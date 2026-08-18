@@ -9,15 +9,29 @@
 const fs = require("fs");
 const path = require("path");
 
-// "gemini-flash-latest"는 Google이 관리하는 별칭으로, 항상 현재 시점의
-// 최신 안정(GA) Flash 모델을 자동으로 가리킨다. 특정 버전명을 직접 박아두면
-// 그 모델이 나중에 신규 사용자에게 지원 종료될 때 이 함수가 깨지므로,
-// 별칭을 사용해 유지보수 부담을 줄인다.
-const GEMINI_MODEL = "gemini-flash-latest";
-const GEMINI_URL =
-  "https://generativelanguage.googleapis.com/v1beta/models/" +
-  GEMINI_MODEL +
-  ":generateContent";
+// 우선순위 순서의 모델 목록. 맨 앞이 기본(primary) 모델이고, 트래픽이 몰려
+// 특정 모델이 과부하(429/503 등)일 때는 다음 모델로 "우회"해 답변을 이어간다.
+//
+// 모두 Google이 관리하는 별칭(-latest)이라 항상 현재 시점의 최신 안정(GA)
+// 모델을 자동으로 가리키며, 특정 버전명을 직접 박아두지 않아 유지보수 부담이 적다.
+//   1) gemini-flash-latest      — 기본. 품질과 속도의 균형.
+//   2) gemini-flash-lite-latest — 더 가볍고 처리량 여유가 커서, 기본 모델이
+//                                 몰릴 때 우회용으로 적합.
+const GEMINI_MODELS = ["gemini-flash-latest", "gemini-flash-lite-latest"];
+
+function geminiUrl(model) {
+  return (
+    "https://generativelanguage.googleapis.com/v1beta/models/" +
+    model +
+    ":generateContent"
+  );
+}
+
+// 과부하·속도 제한처럼 "다른 모델로 우회하면 성공할 수 있는" 일시적 오류 코드.
+// 429(사용량/속도 제한), 500(내부 오류), 503(과부하·UNAVAILABLE), 504(타임아웃).
+function isModelOverloaded(status) {
+  return status === 429 || status === 500 || status === 503 || status === 504;
+}
 
 module.exports = async function handler(req, res) {
   if (req.method !== "POST") {
@@ -63,48 +77,66 @@ module.exports = async function handler(req, res) {
   const contents = history.concat([{ role: "user", parts: [{ text: question }] }]);
 
   try {
-    let geminiRes = await callGemini(apiKey, systemInstruction, contents, true);
-    let data = await geminiRes.json();
+    // 모델 목록을 우선순위대로 시도한다. 과부하·속도 제한(429/5xx)이면 다음
+    // 모델로 우회하고, 그 밖의 오류(잘못된 요청 등)는 우회해도 소용없으므로 즉시 반환한다.
+    let lastStatus = 503;
+    let lastMsg = "Gemini API 호출 실패";
 
-    // thinkingConfig을 이 모델(버전)이 지원하지 않아 실패하는 경우(400)에만 재시도한다.
-    // 429(사용량 초과)·5xx 등은 재시도해도 어차피 실패하고 API 호출만 두 배로 낭비되므로 제외.
-    if (!geminiRes.ok && geminiRes.status === 400) {
-      geminiRes = await callGemini(apiKey, systemInstruction, contents, false);
-      data = await geminiRes.json();
-    }
+    for (let i = 0; i < GEMINI_MODELS.length; i++) {
+      const model = GEMINI_MODELS[i];
 
-    if (!geminiRes.ok) {
-      let msg = (data && data.error && data.error.message) || "Gemini API 호출 실패";
-      // 무료 등급 속도 제한(429)에 걸린 경우, 원문 오류 대신 학생이 이해하기 쉬운 안내로 대체
-      if (geminiRes.status === 429) {
-        msg = "지금 질문이 몰려서 잠시 답변이 지연되고 있어요. 20~30초 후 다시 물어봐 주세요.";
+      let geminiRes = await callGemini(apiKey, model, systemInstruction, contents, true);
+      let data = await geminiRes.json();
+
+      // thinkingConfig을 이 모델(버전)이 지원하지 않아 실패하는 경우(400)에만 재시도한다.
+      if (!geminiRes.ok && geminiRes.status === 400) {
+        geminiRes = await callGemini(apiKey, model, systemInstruction, contents, false);
+        data = await geminiRes.json();
       }
-      res.status(geminiRes.status).json({ error: msg });
+
+      if (geminiRes.ok) {
+        const answer =
+          data &&
+          data.candidates &&
+          data.candidates[0] &&
+          data.candidates[0].content &&
+          data.candidates[0].content.parts &&
+          data.candidates[0].content.parts[0] &&
+          data.candidates[0].content.parts[0].text;
+
+        if (!answer) {
+          res.status(502).json({ error: "Gemini 응답을 해석하지 못했습니다." });
+          return;
+        }
+
+        res.status(200).json({ answer: answer.trim() });
+        return;
+      }
+
+      lastStatus = geminiRes.status;
+      lastMsg = (data && data.error && data.error.message) || "Gemini API 호출 실패";
+
+      // 과부하·속도 제한이면 다음 모델로 우회한다. 남은 모델이 없으면 아래에서 안내로 응답.
+      if (isModelOverloaded(geminiRes.status)) {
+        continue;
+      }
+
+      // 우회해도 소용없는 오류(잘못된 요청 등)는 즉시 반환.
+      res.status(geminiRes.status).json({ error: lastMsg });
       return;
     }
 
-    const answer =
-      data &&
-      data.candidates &&
-      data.candidates[0] &&
-      data.candidates[0].content &&
-      data.candidates[0].content.parts &&
-      data.candidates[0].content.parts[0] &&
-      data.candidates[0].content.parts[0].text;
-
-    if (!answer) {
-      res.status(502).json({ error: "Gemini 응답을 해석하지 못했습니다." });
-      return;
-    }
-
-    res.status(200).json({ answer: answer.trim() });
+    // 모든 모델이 과부하 상태 — 학생이 이해하기 쉬운 안내로 대체
+    res.status(lastStatus).json({
+      error: "지금 질문이 몰려서 잠시 답변이 지연되고 있어요. 20~30초 후 다시 물어봐 주세요.",
+    });
   } catch (err) {
     res.status(500).json({ error: "서버 오류: " + (err && err.message ? err.message : String(err)) });
   }
 };
 
 /** Gemini generateContent 호출. useThinkingConfig=false면 thinkingConfig 없이 호출(구형 모델 대비). */
-async function callGemini(apiKey, systemInstruction, contents, useThinkingConfig) {
+async function callGemini(apiKey, model, systemInstruction, contents, useThinkingConfig) {
   const generationConfig = {
     maxOutputTokens: 2000,
     temperature: 0.4,
@@ -116,7 +148,7 @@ async function callGemini(apiKey, systemInstruction, contents, useThinkingConfig
     generationConfig.thinkingConfig = { thinkingLevel: "minimal" };
   }
 
-  return fetch(GEMINI_URL + "?key=" + apiKey, {
+  return fetch(geminiUrl(model) + "?key=" + apiKey, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
